@@ -86,25 +86,50 @@ def ext_client():
     external_app.dependency_overrides.clear()
 
 
-def test_code_hash_endpoint_is_lightweight(ext_client, monkeypatch):
-    async def fake(crid):
-        return {"content": "const A=1;", "path": "a.tsx", "answer_created_at": 123}
+async def _must_not_read_body(crid):
+    raise AssertionError("해시 폴링 경로는 본문 조회 함수를 부르면 안 된다")
 
-    monkeypatch.setattr(ext, "get_latest_code_message", fake)
+
+def test_code_hash_endpoint_is_lightweight(ext_client, monkeypatch):
+    """저장 컬럼이 있으면 본문(content)을 읽는 조회를 하지 않는다."""
+    full = content_hash("const A=1;")
+
+    async def fake(crid):
+        return {"code_hash": full, "answer_created_at": 123}
+
+    monkeypatch.setattr(ext, "get_latest_code_hash", fake)
+    monkeypatch.setattr(ext, "get_latest_code_message", _must_not_read_body)
     r = ext_client.get(f"/code/hash/{CRID}")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["crid"] == CRID
-    assert body["code_hash"] == content_hash("const A=1;")
+    assert body["code_hash"] == full
     assert body["generated_at"] == 123
     assert "code" not in body  # 경량: 본문 미포함
+
+
+def test_code_hash_endpoint_falls_back_when_column_empty(ext_client, monkeypatch):
+    """저장 컬럼이 비면(마이그레이션 적용 전) 본문을 읽어 즉석 계산한다."""
+
+    async def fake_light(crid):
+        return {"code_hash": None, "answer_created_at": 123}
+
+    async def fake_full(crid):
+        return {"content": "const A=1;", "path": "a.tsx", "answer_created_at": 123}
+
+    monkeypatch.setattr(ext, "get_latest_code_hash", fake_light)
+    monkeypatch.setattr(ext, "get_latest_code_message", fake_full)
+    r = ext_client.get(f"/code/hash/{CRID}")
+    assert r.status_code == 200, r.text
+    assert r.json()["code_hash"] == content_hash("const A=1;")
+    assert r.json()["generated_at"] == 123
 
 
 def test_code_hash_endpoint_404(ext_client, monkeypatch):
     async def fake(crid):
         return None
 
-    monkeypatch.setattr(ext, "get_latest_code_message", fake)
+    monkeypatch.setattr(ext, "get_latest_code_hash", fake)
     r = ext_client.get(f"/code/hash/{CRID}")
     assert r.status_code == 404
 
@@ -150,9 +175,10 @@ def test_description_uses_stored_hash_when_present():
 
 def test_code_hash_endpoint_uses_stored_value(ext_client, monkeypatch):
     async def fake(crid):
-        return {"content": "const A=1;", "code_hash": "STORED_FROM_DB", "answer_created_at": 1}
+        return {"code_hash": "STORED_FROM_DB", "answer_created_at": 1}
 
-    monkeypatch.setattr(ext, "get_latest_code_message", fake)
+    monkeypatch.setattr(ext, "get_latest_code_hash", fake)
+    monkeypatch.setattr(ext, "get_latest_code_message", _must_not_read_body)
     r = ext_client.get(f"/code/hash/{CRID}")
     assert r.status_code == 200, r.text
     assert r.json()["code_hash"] == "STORED_FROM_DB"  # DB 컬럼 우선
@@ -184,9 +210,14 @@ def test_external_responses_expose_short(ext_client, monkeypatch):
     async def fake_code(crid):
         return {"content": "Z", "path": "p.tsx", "answer_created_at": 1}
 
-    monkeypatch.setattr(ext, "get_latest_code_message", fake_code)
-    body = ext_client.get(f"/code/{CRID}").json()
     full = content_hash("Z")
+
+    async def fake_hash(crid):
+        return {"code_hash": full, "answer_created_at": 1}
+
+    monkeypatch.setattr(ext, "get_latest_code_message", fake_code)
+    monkeypatch.setattr(ext, "get_latest_code_hash", fake_hash)
+    body = ext_client.get(f"/code/{CRID}").json()
     assert body["code_hash"] == full and body["code_hash_short"] == full[:7]
 
     hbody = ext_client.get(f"/code/hash/{CRID}").json()
@@ -194,14 +225,17 @@ def test_external_responses_expose_short(ext_client, monkeypatch):
 
 
 def test_description_hash_endpoint(ext_client, monkeypatch):
-    async def fake(crid):
-        return {"content": "DESC", "edited_content": None, "version": 2, "created_at": 9}
+    """저장 컬럼이 있으면 본문(content·edited_content)을 읽는 조회를 하지 않는다."""
+    full = content_hash("DESC")
 
-    monkeypatch.setattr(ext, "get_latest_description", fake)
+    async def fake(crid):
+        return {"description_hash": full, "version": 2, "created_at": 9}
+
+    monkeypatch.setattr(ext, "get_latest_description_hash", fake)
+    monkeypatch.setattr(ext, "get_latest_description", _must_not_read_body)
     r = ext_client.get(f"/description/hash/{CRID}")
     assert r.status_code == 200, r.text
     body = r.json()
-    full = content_hash("DESC")
     assert body["description_hash"] == full
     assert body["description_hash_short"] == full[:7]
     assert body["version"] == 2
@@ -209,19 +243,26 @@ def test_description_hash_endpoint(ext_client, monkeypatch):
 
 
 def test_description_hash_endpoint_prefers_edited(ext_client, monkeypatch):
+    """저장 컬럼이 비면(마이그레이션 적용 전) 본문을 읽어 편집본 우선으로 계산한다."""
+
+    async def fake_light(crid):
+        return {"description_hash": None, "version": 3, "created_at": 1}
+
     async def fake(crid):
         return {"content": "ORIG", "edited_content": "EDIT", "version": 3, "created_at": 1}
 
+    monkeypatch.setattr(ext, "get_latest_description_hash", fake_light)
     monkeypatch.setattr(ext, "get_latest_description", fake)
     body = ext_client.get(f"/description/hash/{CRID}").json()
     assert body["description_hash"] == content_hash("EDIT")  # 편집본 우선
+    assert body["version"] == 3
 
 
 def test_description_hash_endpoint_404(ext_client, monkeypatch):
     async def fake(crid):
         return None
 
-    monkeypatch.setattr(ext, "get_latest_description", fake)
+    monkeypatch.setattr(ext, "get_latest_description_hash", fake)
     assert ext_client.get(f"/description/hash/{CRID}").status_code == 404
 
 
