@@ -47,8 +47,10 @@ from app.schemas.external import (
 )
 from app.services.supabase_db import (
     get_chat_room,
+    get_latest_code_hash,
     get_latest_code_message,
     get_latest_description,
+    get_latest_description_hash,
     get_messages_paginated,
 )
 
@@ -184,19 +186,30 @@ async def get_external_code_hash(
     ),
 ) -> ExternalCodeHashResponse:
     crid_str = str(crid)
-    message = await get_latest_code_message(crid_str)
+    # 폴링 경로라 본문(content)을 읽지 않고 저장 컬럼만 조회한다.
+    message = await get_latest_code_hash(crid_str)
     if message is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No code found for crid: {crid_str}",
         )
 
-    # DB 저장 컬럼 우선, 없으면(마이그레이션 적용 전) content 로 즉석 계산
-    code_hash = message.get("code_hash") or content_hash(message.get("content", ""))
+    code_hash = message.get("code_hash")
+    generated_at = message.get("answer_created_at", 0)
+    if not code_hash:
+        # 저장 컬럼이 비어 있을 때만(마이그레이션 적용 전) 본문을 읽어 즉석 계산
+        full = await get_latest_code_message(crid_str)
+        if full is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No code found for crid: {crid_str}",
+            )
+        code_hash = content_hash(full.get("content", ""))
+        generated_at = full.get("answer_created_at", 0)
     return ExternalCodeHashResponse(
         crid=crid_str,
         code_hash=code_hash,
-        generated_at=message.get("answer_created_at", 0),
+        generated_at=generated_at,
     )
 
 
@@ -280,17 +293,26 @@ async def get_external_description_hash(
     ),
 ) -> ExternalDescriptionHashResponse:
     crid_str = str(crid)
-    record = await get_latest_description(crid_str)
+    # 폴링 경로라 본문(content·edited_content)을 읽지 않고 저장 컬럼만 조회한다.
+    record = await get_latest_description_hash(crid_str)
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No description found for crid: {crid_str}",
         )
 
-    edited = record.get("edited_content")
-    content = edited if edited else record.get("content", "")
-    # DB 저장 컬럼 우선, 없으면(마이그레이션 적용 전) 표시 본문으로 즉석 계산
-    description_hash = record.get("description_hash") or content_hash(content)
+    description_hash = record.get("description_hash")
+    if not description_hash:
+        # 저장 컬럼이 비어 있을 때만(마이그레이션 적용 전) 본문을 읽어 즉석 계산
+        full = await get_latest_description(crid_str)
+        if full is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No description found for crid: {crid_str}",
+            )
+        record = full
+        edited = full.get("edited_content")
+        description_hash = content_hash(edited if edited else full.get("content", ""))
     return ExternalDescriptionHashResponse(
         crid=crid_str,
         description_hash=description_hash,
@@ -358,10 +380,15 @@ async def get_external_messages(
             detail=f"Room not found for crid: {crid_str}",
         )
 
-    page = await get_messages_paginated(crid_str, limit=limit, cursor=cursor, order=order)
+    # include_code=false(기본)면 코드 본문 컬럼을 DB 에서 아예 읽지 않는다.
+    page = await get_messages_paginated(
+        crid_str, limit=limit, cursor=cursor, order=order, include_content=include_code
+    )
     items = []
     for m in page.get("messages") or []:
         content = m.get("content") or ""
+        # code_hash 는 코드가 없으면 NULL 인 저장 컬럼이라 본문 없이도 코드 유무를 알 수 있다.
+        has_code = bool(content) or bool(m.get("code_hash"))
         items.append(
             ExternalMessageItem(
                 id=str(m.get("id", "")),
@@ -370,7 +397,7 @@ async def get_external_messages(
                 status=m.get("status") or "",
                 question_created_at=m.get("question_created_at"),
                 answer_created_at=m.get("answer_created_at"),
-                has_code=bool(content),
+                has_code=has_code,
                 # 저장 컬럼이 비어 있으면 모델 validator 가 code 로 계산한다.
                 code_hash=m.get("code_hash") or (content_hash(content) if content else None),
                 code_path=m.get("path") or None,

@@ -463,12 +463,21 @@ async def get_messages_until(
     return result.data  # type: ignore[return-value]
 
 
+# content(코드 본문, 메시지당 평균 22KB)를 뺀 chat_messages 컬럼.
+_MESSAGE_COLUMNS_WITHOUT_CONTENT = (
+    "id, room_id, question, text, path, question_created_at, "
+    "answer_created_at, status, image_urls, code_hash"
+)
+
+
 @handle_db_error("메시지 페이지네이션 조회 실패")
 async def get_messages_paginated(
     room_id: str,
     limit: int = 20,
     cursor: int | None = None,
     order: SortOrder = "desc",
+    *,
+    include_content: bool = True,
 ) -> PaginatedMessages:
     """
     채팅방의 메시지 목록 페이지네이션 조회
@@ -478,6 +487,8 @@ async def get_messages_paginated(
         limit: 페이지당 메시지 수 (기본 20, 최대 100)
         cursor: 페이지네이션 커서 (answer_created_at timestamp)
         order: 정렬 순서 ("asc" 또는 "desc", 기본 "desc" - 최신순)
+        include_content: False 면 대용량 content(코드 본문) 컬럼을 빼고 조회한다.
+            코드 유무는 code_hash(코드가 없으면 NULL)로 판정할 수 있다.
 
     Returns:
         PaginatedMessages: 메시지 목록, 다음 커서, 더 있는지 여부, 총 개수
@@ -499,7 +510,7 @@ async def get_messages_paginated(
     async def get_docs() -> list[dict]:
         query = (
             client.table("chat_messages")
-            .select("*")
+            .select("*" if include_content else _MESSAGE_COLUMNS_WITHOUT_CONTENT)
             .eq("room_id", room_id)
         )
 
@@ -639,6 +650,33 @@ async def get_latest_code_message(room_id: str) -> MessageData | None:
     if result.data:
         return result.data[0]  # type: ignore[return-value]
     return None
+
+
+@handle_db_error("최신 코드 해시 조회 실패")
+async def get_latest_code_hash(room_id: str) -> dict | None:
+    """
+    채팅방 최신 코드 메시지의 해시만 경량 조회 (변경 탐지 폴링용).
+
+    get_latest_code_message 와 같은 행을 고르되 content 본문은 읽지 않는다.
+
+    Args:
+        room_id: 채팅방 ID
+
+    Returns:
+        {"code_hash": str | None, "answer_created_at": int} 또는 None
+    """
+    client = await get_supabase_client()
+    result = await (
+        client.table("chat_messages")
+        .select("code_hash, answer_created_at")
+        .eq("room_id", room_id)
+        .neq("content", "")
+        .neq("path", "")
+        .order("answer_created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
 
 
 async def cleanup_stuck_generating_messages(*, max_age_minutes: int = 15) -> int:
@@ -1068,6 +1106,31 @@ async def get_latest_description(room_id: str) -> dict | None:
     result = (
         await client.table("descriptions")
         .select("*")
+        .eq("room_id", room_id)
+        .order("version", desc=True)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
+@handle_db_error("최신 디스크립션 해시 조회 실패")
+async def get_latest_description_hash(room_id: str) -> dict | None:
+    """
+    채팅방 최신 디스크립션의 해시만 경량 조회 (변경 탐지 폴링용).
+
+    content·edited_content 본문은 읽지 않는다.
+
+    Args:
+        room_id: 채팅방 ID
+
+    Returns:
+        {"description_hash": str | None, "version": int, "created_at": int} 또는 None
+    """
+    client = await get_supabase_client()
+    result = (
+        await client.table("descriptions")
+        .select("description_hash, version, created_at")
         .eq("room_id", room_id)
         .order("version", desc=True)
         .limit(1)
