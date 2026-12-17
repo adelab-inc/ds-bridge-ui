@@ -60,16 +60,26 @@ def client():
     external_module.external_app.dependency_overrides.clear()
 
 
+# 가장 최근 _patch 이후 get_messages_paginated 에 전달된 include_content 값
+include_content_calls: list[bool] = []
+
+
 def _patch(monkeypatch, *, messages=None, total=2, next_cursor=None, has_more=False, room=object()):
     calls: list[dict] = []
+    include_content_calls.clear()
 
     async def fake_room(room_id):
         return None if room is None else {"id": room_id, "storybook_url": "t"}
 
-    async def fake_paginated(room_id, limit=20, cursor=None, order="desc"):
+    async def fake_paginated(room_id, limit=20, cursor=None, order="desc", *, include_content=True):
         calls.append({"room_id": room_id, "limit": limit, "cursor": cursor, "order": order})
+        include_content_calls.append(include_content)
+        rows = _MESSAGES if messages is None else messages
+        if not include_content:
+            # 실제 DB 조회처럼 content 컬럼을 응답에서 뺀다.
+            rows = [{k: v for k, v in r.items() if k != "content"} for r in rows]
         return {
-            "messages": _MESSAGES if messages is None else messages,
+            "messages": rows,
             "next_cursor": next_cursor,
             "has_more": has_more,
             "total_count": total,
@@ -101,19 +111,22 @@ def test_field_mapping_excludes_code_body(monkeypatch, client):
     assert first["question_created_at"] == 500
     assert first["answer_created_at"] == 900
 
-    assert second["has_code"] is False, "content 가 비면 has_code=false"
+    assert second["has_code"] is False, "code_hash 가 NULL 이면 has_code=false"
+    assert include_content_calls == [False], "기본 조회는 content 컬럼을 읽지 않는다"
     assert second["answer"] is None
     assert second["status"] == "ERROR"
 
 
 def test_code_hash_is_computed_when_column_empty(monkeypatch, client):
-    """code_hash 컬럼이 비면 content 로 계산한다 (ExternalCodeResponse 와 동일 규칙)."""
+    """본문을 읽는 include_code=true 경로에서는 code_hash 컬럼이 비면 content 로 계산한다."""
     rows = [{**_MESSAGES[0], "code_hash": None}]
     _patch(monkeypatch, messages=rows, total=1)
-    res = client.get(f"/external/messages/{CRID}")
+    res = client.get(f"/external/messages/{CRID}", params={"include_code": "true"})
 
     assert res.status_code == 200, res.text
     assert res.json()["messages"][0]["code_hash"] == content_hash(CODE)
+    assert res.json()["messages"][0]["has_code"] is True
+    assert include_content_calls == [True]
 
 
 def test_empty_room_returns_empty_list_not_404(monkeypatch, client):
@@ -178,6 +191,12 @@ def test_include_code_option_returns_body(monkeypatch, client):
 
 
 def test_requires_api_key(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "app.core.auth.get_settings",
+        lambda: SimpleNamespace(x_external_key="dependency-test-external-key"),
+    )
     _patch(monkeypatch)
     res = TestClient(app).get(f"/external/messages/{CRID}")
 
