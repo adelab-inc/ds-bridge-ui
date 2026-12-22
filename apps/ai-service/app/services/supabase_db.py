@@ -8,7 +8,7 @@ from functools import wraps
 from zoneinfo import ZoneInfo
 from typing import Any, Literal, ParamSpec, TypedDict, TypeVar
 
-from supabase import acreate_client, AsyncClient
+from supabase import AsyncClient, AsyncClientOptions, acreate_client
 
 from app.core.config import get_settings
 
@@ -64,6 +64,19 @@ class PaginatedMessages(TypedDict):
 def get_timestamp_ms() -> int:
     """현재 시간을 밀리초 단위 timestamp로 반환"""
     return int(time.time() * 1000)
+
+
+def _is_uuid(value: str) -> bool:
+    """UUID 형식 여부. chat_rooms.id·chat_messages.id 는 uuid 컬럼이라 형식이 아니면 존재할 수 없다.
+
+    형식이 아닌 값으로 조회하면 Postgres 가 22P02 를 내고, maybe_single() 이 이를
+    "Missing response" APIError 로 바꿔 던져 404 대신 500 이 된다. 조회 전에 걸러 None 으로 돌린다.
+    """
+    try:
+        uuid.UUID(str(value))
+    except ValueError:
+        return False
+    return True
 
 
 # ============================================================================
@@ -150,8 +163,17 @@ async def get_supabase_client() -> AsyncClient:
             _supabase_client = await acreate_client(
                 settings.supabase_url,
                 settings.supabase_service_role_key,
+                options=AsyncClientOptions(
+                    postgrest_client_timeout=settings.supabase_postgrest_timeout,
+                ),
             )
-            logger.info("Supabase client initialized", extra={"url": settings.supabase_url})
+            logger.info(
+                "Supabase client initialized",
+                extra={
+                    "url": settings.supabase_url,
+                    "postgrest_timeout": settings.supabase_postgrest_timeout,
+                },
+            )
         except Exception as e:
             logger.error("Supabase initialization failed", extra={"error": str(e)})
             raise DatabaseError(f"Supabase 초기화 실패: {str(e)}") from e
@@ -230,6 +252,9 @@ async def get_chat_room(room_id: str) -> RoomData | None:
     Raises:
         DatabaseError: DB 작업 실패
     """
+    if not _is_uuid(room_id):
+        return None
+
     client = await get_supabase_client()
     result = await client.table("chat_rooms").select("*").eq("id", room_id).maybe_single().execute()
 
@@ -411,6 +436,9 @@ async def get_message_by_id(message_id: str) -> MessageData | None:
     Returns:
         메시지 데이터 또는 None
     """
+    if not _is_uuid(message_id):
+        return None
+
     client = await get_supabase_client()
     result = await (
         client.table("chat_messages")
@@ -419,7 +447,8 @@ async def get_message_by_id(message_id: str) -> MessageData | None:
         .maybe_single()
         .execute()
     )
-    return result.data  # type: ignore[return-value]
+    # maybe_single() 은 0건이면 응답 객체 대신 None 을 돌려준다.
+    return result.data if result else None  # type: ignore[return-value]
 
 
 @handle_db_error("메시지 조회 실패")
