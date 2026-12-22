@@ -66,6 +66,19 @@ def get_timestamp_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _is_uuid(value: str) -> bool:
+    """UUID 형식 여부. chat_rooms.id·chat_messages.id 는 uuid 컬럼이라 형식이 아니면 존재할 수 없다.
+
+    형식이 아닌 값으로 조회하면 Postgres 가 22P02 를 내고, maybe_single() 이 이를
+    "Missing response" APIError 로 바꿔 던져 404 대신 500 이 된다. 조회 전에 걸러 None 으로 돌린다.
+    """
+    try:
+        uuid.UUID(str(value))
+    except ValueError:
+        return False
+    return True
+
+
 # ============================================================================
 # Custom Exceptions
 # ============================================================================
@@ -239,6 +252,9 @@ async def get_chat_room(room_id: str) -> RoomData | None:
     Raises:
         DatabaseError: DB 작업 실패
     """
+    if not _is_uuid(room_id):
+        return None
+
     client = await get_supabase_client()
     result = await client.table("chat_rooms").select("*").eq("id", room_id).maybe_single().execute()
 
@@ -420,6 +436,9 @@ async def get_message_by_id(message_id: str) -> MessageData | None:
     Returns:
         메시지 데이터 또는 None
     """
+    if not _is_uuid(message_id):
+        return None
+
     client = await get_supabase_client()
     result = await (
         client.table("chat_messages")
@@ -428,7 +447,8 @@ async def get_message_by_id(message_id: str) -> MessageData | None:
         .maybe_single()
         .execute()
     )
-    return result.data  # type: ignore[return-value]
+    # maybe_single() 은 0건이면 응답 객체 대신 None 을 돌려준다.
+    return result.data if result else None  # type: ignore[return-value]
 
 
 @handle_db_error("메시지 조회 실패")
