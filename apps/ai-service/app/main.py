@@ -187,7 +187,8 @@ async def health_check():
     db_status = "connected"
     try:
         client = await get_supabase_client()
-        await client.table("chat_rooms").select("id", count="exact").limit(0).execute()
+        # 연결 확인만 하면 되므로 행 1개만 읽는다 (count="exact" 는 매번 테이블 전체를 센다).
+        await client.table("chat_rooms").select("id").limit(1).execute()
     except (DatabaseError, Exception):
         db_status = "disconnected"
 

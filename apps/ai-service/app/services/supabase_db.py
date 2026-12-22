@@ -8,7 +8,7 @@ from functools import wraps
 from zoneinfo import ZoneInfo
 from typing import Any, Literal, ParamSpec, TypedDict, TypeVar
 
-from supabase import acreate_client, AsyncClient
+from supabase import AsyncClient, AsyncClientOptions, acreate_client
 
 from app.core.config import get_settings
 
@@ -150,8 +150,17 @@ async def get_supabase_client() -> AsyncClient:
             _supabase_client = await acreate_client(
                 settings.supabase_url,
                 settings.supabase_service_role_key,
+                options=AsyncClientOptions(
+                    postgrest_client_timeout=settings.supabase_postgrest_timeout,
+                ),
             )
-            logger.info("Supabase client initialized", extra={"url": settings.supabase_url})
+            logger.info(
+                "Supabase client initialized",
+                extra={
+                    "url": settings.supabase_url,
+                    "postgrest_timeout": settings.supabase_postgrest_timeout,
+                },
+            )
         except Exception as e:
             logger.error("Supabase initialization failed", extra={"error": str(e)})
             raise DatabaseError(f"Supabase 초기화 실패: {str(e)}") from e

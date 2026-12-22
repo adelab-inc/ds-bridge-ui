@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     # Supabase
     supabase_url: str = ""
     supabase_service_role_key: str = ""
+    # PostgREST(DB) 요청 1건당 타임아웃(초). supabase-py 기본값 120초를 그대로 쓰면 DB가 멈췄을 때
+    # 요청이 2분씩 매달려 Cloud Run 동시 처리 슬롯과 HTTP 연결을 붙잡고, 밀린 요청이 회복을 늦춘다
+    # (2026-12-17 장애 때 응답 120~136초 실측). 정상 DB 조회는 요청 단위 최대 ~4초(12-18 이후
+    # prod 실측)라 15초에 끊는다. 모델 호출·broadcast(자체 10초)·Storage 클라이언트와는 무관하다.
+    supabase_postgrest_timeout: float = 15.0
     # 사용자 JWT 검증 ON/OFF 스위치 (무중단 롤아웃용 마스터 스위치).
     # True 면 보호 엔드포인트(방/메시지 삭제)에서 Supabase 사용자 토큰을 검증해 소유권을 강제한다.
     # 토큰은 Supabase JWKS(공개키, ES256)로 검증하므로 별도 시크릿이 필요 없다

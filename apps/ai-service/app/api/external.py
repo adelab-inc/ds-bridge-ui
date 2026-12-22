@@ -46,6 +46,7 @@ from app.schemas.external import (
     ExternalMessagesResponse,
 )
 from app.services.supabase_db import (
+    DatabaseError,
     get_chat_room,
     get_latest_code_hash,
     get_latest_code_message,
@@ -55,6 +56,10 @@ from app.services.supabase_db import (
 )
 
 logger = logging.getLogger(__name__)
+
+# DB 장애 응답 — 호출자가 재시도 여부를 판단할 수 있도록 500 과 구분한다.
+_DB_UNAVAILABLE_DETAIL = "Database temporarily unavailable. Please retry shortly."
+_DB_UNAVAILABLE_RETRY_AFTER_SECONDS = 10
 
 # 라우터 레벨 공통 응답 (모든 엔드포인트에 자동 적용)
 _COMMON_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -98,9 +103,16 @@ _COMMON_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     },
     500: {
         "model": ExternalErrorResponse,
-        "description": "서버 내부 오류 (DB 장애 등)",
+        "description": "서버 내부 오류",
         "content": {
             "application/json": {"example": {"detail": "Internal server error"}}
+        },
+    },
+    503: {
+        "model": ExternalErrorResponse,
+        "description": "DB 일시 장애 (응답 지연·연결 실패). `Retry-After` 초 뒤 재시도",
+        "content": {
+            "application/json": {"example": {"detail": _DB_UNAVAILABLE_DETAIL}}
         },
     },
 }
@@ -127,7 +139,8 @@ router = APIRouter(
         "- `404` — 해당 crid 의 채팅방에 아직 생성된 코드가 없음\n"
         "- `422` — `crid` 가 UUID 형식이 아님\n"
         "- `401`/`403` — 인증 실패 (`X-API-Key` 헤더 누락/불일치)\n"
-        "- `500` — 서버 내부 오류"
+        "- `500` — 서버 내부 오류\n"
+        "- `503` — DB 일시 장애. `Retry-After` 초 뒤 재시도"
     ),
     response_description="채팅방의 최신 생성 코드와 메타데이터",
 )
@@ -171,7 +184,7 @@ async def get_external_code(
         "**응답 필드**\n"
         "- `code_hash` — 최신 코드 본문의 SHA-256 해시(hex, 64자). `/code/{crid}` 의 `code_hash` 와 동일\n"
         "- `generated_at` — 코드 생성 시각 (Unix epoch milliseconds)\n\n"
-        "**에러** — `/code/{crid}` 와 동일 (404/422/401/403/500)"
+        "**에러** — `/code/{crid}` 와 동일 (404/422/401/403/500/503)"
     ),
     response_description="채팅방 최신 코드의 해시와 생성 시각",
 )
@@ -228,7 +241,8 @@ async def get_external_code_hash(
         "- `404` — 해당 crid 의 채팅방에 아직 추출된 디스크립션이 없음\n"
         "- `422` — `crid` 가 UUID 형식이 아님\n"
         "- `401`/`403` — 인증 실패 (`X-API-Key` 헤더 누락/불일치)\n"
-        "- `500` — 서버 내부 오류"
+        "- `500` — 서버 내부 오류\n"
+        "- `503` — DB 일시 장애. `Retry-After` 초 뒤 재시도"
     ),
     response_description="채팅방의 최신 디스크립션과 버전 정보",
 )
@@ -278,7 +292,7 @@ async def get_external_description(
         "- `description_hash` — 최신 디스크립션(편집본 우선) 본문의 SHA-256 해시(hex, 64자)\n"
         "- `description_hash_short` — git 약식(앞 7자, 표시용)\n"
         "- `version` / `updated_at` — 버전·생성 시각\n\n"
-        "**에러** — `/description/{crid}` 와 동일 (404/422/401/403/500)"
+        "**에러** — `/description/{crid}` 와 동일 (404/422/401/403/500/503)"
     ),
     response_description="채팅방 최신 디스크립션의 해시와 버전/시각",
 )
@@ -344,7 +358,8 @@ async def get_external_description_hash(
         "- `404` — 해당 crid 의 채팅방이 존재하지 않음\n"
         "- `422` — `crid` 가 UUID 형식이 아님\n"
         "- `401`/`403` — 인증 실패 (`X-API-Key` 헤더 누락/불일치)\n"
-        "- `500` — 서버 내부 오류"
+        "- `500` — 서버 내부 오류\n"
+        "- `503` — DB 일시 장애. `Retry-After` 초 뒤 재시도"
     ),
     response_description="대화 내역과 페이지네이션 정보",
 )
@@ -454,7 +469,8 @@ external_app = FastAPI(
         "- `404` — 채팅방에 해당 데이터가 아직 생성되지 않음 "
         "(`/messages` 는 채팅방 자체가 없을 때만 404, 대화가 0건이면 빈 배열)\n"
         "- `422` — `crid` 가 UUID 형식이 아님\n"
-        "- `500` — 서버 내부 오류\n\n"
+        "- `500` — 서버 내부 오류\n"
+        "- `503` — DB 일시 장애 (응답 지연·연결 실패). `Retry-After` 헤더의 초만큼 기다렸다 재시도\n\n"
         "모든 에러 응답은 `{\"detail\": \"<message>\"}` 형식으로 통일됩니다."
     ),
     version="0.1.0",
@@ -493,14 +509,34 @@ async def _external_validation_exception_handler(
     )
 
 
+@external_app.exception_handler(DatabaseError)
+async def _external_database_exception_handler(
+    request: Request, exc: DatabaseError
+) -> JSONResponse:
+    """DB 장애(타임아웃·연결 실패 등)는 503 + Retry-After 로 응답.
+
+    외부 파트너는 대부분 주기 폴링이라, 일시 장애임을 알려야 즉시 재호출 대신 간격을 두고
+    재시도할 수 있다. 원인은 서버 로그로만 남긴다.
+    """
+    logger.warning(
+        "External API database unavailable",
+        extra={"path": request.url.path, "method": request.method, "error": str(exc)},
+    )
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": _DB_UNAVAILABLE_DETAIL},
+        headers={"Retry-After": str(_DB_UNAVAILABLE_RETRY_AFTER_SECONDS)},
+    )
+
+
 @external_app.exception_handler(Exception)
 async def _external_unhandled_exception_handler(
     request: Request, _exc: Exception
 ) -> JSONResponse:
     """예상 못한 예외에 대해 500 + 일관된 detail 형태로 응답.
 
-    HTTPException 은 FastAPI 가 먼저 처리하므로 여기 안 옴.
-    DB 장애 / 네트워크 오류 / 예측 못한 버그가 주 케이스. 호출자에게 내부 stacktrace
+    HTTPException 은 FastAPI 가 먼저 처리하므로 여기 안 옴. DB 장애(DatabaseError)는
+    위 503 핸들러가 받는다. 네트워크 오류 / 예측 못한 버그가 주 케이스. 호출자에게 내부 stacktrace
     는 노출하지 않고 서버 로그로만 남김.
     """
     logger.exception(
